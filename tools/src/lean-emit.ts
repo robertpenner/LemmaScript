@@ -6,9 +6,9 @@
  */
 
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesNameInDecl, patternBinders } from "./ir.js";
+import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
-import { freshName, freshNameWhere } from "./names.js";
+import { freshName, freshNameWhere, isUserName } from "./names.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
 
@@ -69,7 +69,7 @@ function tyToLean(ty: Ty): string {
     }
     case "user": return ty.name;
     case "fn": {
-      const params = ty.params.map(p => {
+      const params = ty.params.length === 0 ? ["Unit"] : ty.params.map(p => {
         const s = tyToLean(p);
         return s.includes(" ") ? `(${s})` : s;
       });
@@ -404,7 +404,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "lambda": {
-      const params = e.params.map(p => e.typedParams ? `(${p.name} : ${tyToLean(p.type)})` : p.name).join(" ");
+      const params = e.params.length === 0
+        ? (e.typedParams ? "(_ : Unit)" : "()")
+        : e.params.map(p => e.typedParams ? `(${p.name} : ${tyToLean(p.type)})` : p.name).join(" ");
       // Single return statement → expression lambda
       if (e.body.length === 1 && e.body[0].kind === "return") {
         return `(fun ${params} => ${emitExpr(e.body[0].value)})`;
@@ -453,7 +455,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const l = emitExpr(e.left);
         const r = emitExpr(e.right);
         const condProp = isPropValued(e.left) ? l : `(${l}) = true`;
-        const h = `_h${_depIfCounter++}`;
+        const h = freshName(`_h${_depIfCounter++}`);
         const tVal = _boolCtx ? "true" : "True";
         const fVal = _boolCtx ? "false" : "False";
         const rExpr = _boolCtx && isPropValued(e.right) ? `decide (${r})` : r;
@@ -491,7 +493,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         if (tailHasCU(i)) {
           const pStr = emitExpr(p);
           const pProp = isPropValued(p) ? pStr : `(${pStr}) = true`;
-          const h = `_h${_depIfCounter++}`;
+          const h = freshName(`_h${_depIfCounter++}`);
           acc = `∀ (${h} : ${pProp}), ${acc}`;
         } else {
           acc = `${wrapOperand(p, prec("→"))} → ${acc}`;
@@ -504,7 +506,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // A bare negative literal argument (`f -7 2`) parses as subtraction in Lean.
       const args = e.args.map(a => {
         const s = emitExpr(a);
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || s.startsWith("-")) ? `(${s})` : s;
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
       });
       // Datatype constructor (tagged by transform): Lean needs the qualified name
       // `BaseType.variant`; a bare `variant` is an unknown identifier. (Dafny keeps
@@ -541,15 +543,29 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // access with a discriminator test, so that branch is never reached.
       if (e.fromUnion) {
         const ctors = _unionCtors.get(e.fromUnion);
-        // Pin the owning ctor when given (field names repeat across variants);
-        // otherwise fall back to the sole variant carrying this field name.
-        const owner = (e.ctor ? ctors?.find(c => c.name === e.ctor) : undefined)
-          ?? ctors?.find(c => c.fields.some(f => f.name === e.field));
-        if (owner) {
-          const idx = owner.fields.findIndex(f => f.name === e.field);
-          const pats = owner.fields.map((_, i) => (i === idx ? "_v" : "_")).join(" ");
-          const fty = tyToLean(owner.fields[idx].type);
-          return `(match ${emitExpr(e.obj)} with | .${leanCtorName(owner.name)} ${pats} => _v | _ => (default : ${fty}))`;
+        // Pin the owning ctor when given (field names repeat across variants
+        // with distinct types or narrowed provenance); otherwise project the
+        // field from every constructor carrying it with a common Lean type so
+        // reads after reassignment return the live variant's value rather than `default`.
+        let owners = e.ctor
+          ? ctors?.filter(c => c.name === e.ctor)
+          : ctors?.filter(c => c.fields.some(f => f.name === e.field));
+        if (owners && owners.length > 0 && ctors) {
+          const firstIdx = owners[0].fields.findIndex(f => f.name === e.field);
+          const fty = tyToLean(owners[0].fields[firstIdx].type);
+          const compatible = Boolean(e.ctor) || owners.every(c => {
+            const idx = c.fields.findIndex(f => f.name === e.field);
+            return idx >= 0 && tyToLean(c.fields[idx].type) === fty;
+          });
+          if (compatible) {
+            const arms = owners.map(owner => {
+              const idx = owner.fields.findIndex(f => f.name === e.field);
+              const pats = owner.fields.map((_, i) => (i === idx ? "_v" : "_")).join(" ");
+              return `| .${leanCtorName(owner.name)} ${pats} => _v`;
+            });
+            const fallback = owners.length < ctors.length ? ` | _ => (default : ${fty})` : "";
+            return `(match ${emitExpr(e.obj)} with ${arms.join(" ")}${fallback})`;
+          }
         }
       }
       const obj = emitExpr(e.obj);
@@ -587,6 +603,42 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "record": {
+      if (e.spread && e.ctorOf && _unionCtors.has(e.ctorOf)) {
+        const ctors = _unionCtors.get(e.ctorOf)!;
+        const hasAllFields = (c: CtorInfo) => e.fields.every(f => c.fields.some(cf => cf.name === f.name));
+        const targetCtors = (e.ctor ? ctors.filter(c => c.name === e.ctor) : ctors).filter(hasAllFields);
+        if (targetCtors.length > 0) {
+          const updatesByName = new Map(e.fields.map(f => [f.name, emitExpr(f.value)]));
+          const updText = [...updatesByName.values()].join(" ");
+          const arms = targetCtors.map(c => {
+            const pats: string[] = [];
+            const args: string[] = [];
+            const usedBinders = new Set<string>();
+            c.fields.forEach((cf, i) => {
+              const upd = updatesByName.get(cf.name);
+              if (upd !== undefined) {
+                pats.push("_");
+                args.push(`(${upd})`);
+              } else {
+                const bv = freshNameWhere(`_f${i}`, name =>
+                  isUserName(name) ||
+                  usedBinders.has(name) ||
+                  e.fields.some(f => usesName(f.value, name)) ||
+                  updText.includes(name)
+                );
+                usedBinders.add(bv);
+                pats.push(bv);
+                args.push(bv);
+              }
+            });
+            const patStr = pats.length > 0 ? `.${leanCtorName(c.name)} ${pats.join(" ")}` : `.${leanCtorName(c.name)}`;
+            const rhsStr = args.length > 0 ? `${e.ctorOf}.${leanCtorName(c.name)} ${args.join(" ")}` : `${e.ctorOf}.${leanCtorName(c.name)}`;
+            return `| ${patStr} => ${rhsStr}`;
+          });
+          const fallback = targetCtors.length < ctors.length ? " | _other => _other" : "";
+          return `(match ${emitExpr(e.spread)} with ${arms.join(" ")}${fallback})`;
+        }
+      }
       const fields = e.fields.map(f => `${escapeName(f.name)} := ${emitExpr(f.value)}`);
       if (e.spread) return `{ ${emitExpr(e.spread)} with ${fields.join(", ")} }`;
       return `{ ${fields.join(", ")} }`;
@@ -597,7 +649,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (hasCU) {
         const c = emitExpr(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
-        const h = `_h${_depIfCounter++}`;
+        const h = freshName(`_h${_depIfCounter++}`);
         const t = emitExpr(e.then);
         const f = emitExpr(e.else);
         const tExpr = _boolCtx && isPropValued(e.then) ? `decide (${t})` : t;
@@ -663,7 +715,7 @@ function emitStmts(stmts: Stmt[], indent: number): string {
         anyExprInStmts(rest, x => x.kind === "checkedUnwrap")) {
       const c = emitExpr(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
-      const h = `_h${_depIfCounter++}`;
+      const h = freshName(`_h${_depIfCounter++}`);
       out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
       break;
     }
@@ -713,23 +765,25 @@ function emitStmt(s: Stmt, indent: number): string {
     case "continue": return `${pad}continue`;
 
     case "if": {
+      const emitBlock = (stmts: Stmt[], ind: number): string =>
+        stmts.length === 0 ? `${"  ".repeat(ind)}pure ()` : emitStmts(stmts, ind);
       const hasCU = anyExprInStmts(s.then, x => x.kind === "checkedUnwrap") ||
         anyExprInStmts(s.else, x => x.kind === "checkedUnwrap");
       const condText = hasCU
         ? (() => {
           const c = emitExpr(s.cond);
           const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
-          return `_h${_depIfCounter++} : ${condProp}`;
+          return `${freshName(`_h${_depIfCounter++}`)} : ${condProp}`;
         })()
         : emitExpr(s.cond);
-      let out = `${pad}if ${condText} then\n${emitStmts(s.then, indent + 1)}`;
+      let out = `${pad}if ${condText} then\n${emitBlock(s.then, indent + 1)}`;
       if (s.else.length > 0) {
         if (!hasCU && s.else.length === 1 && s.else[0].kind === "if") {
           const ei = s.else[0];
-          out += `\n${pad}else if ${emitExpr(ei.cond)} then\n${emitStmts(ei.then, indent + 1)}`;
-          if (ei.else.length > 0) out += `\n${pad}else\n${emitStmts(ei.else, indent + 1)}`;
+          out += `\n${pad}else if ${emitExpr(ei.cond)} then\n${emitBlock(ei.then, indent + 1)}`;
+          if (ei.else.length > 0) out += `\n${pad}else\n${emitBlock(ei.else, indent + 1)}`;
         } else {
-          out += `\n${pad}else\n${emitStmts(s.else, indent + 1)}`;
+          out += `\n${pad}else\n${emitBlock(s.else, indent + 1)}`;
         }
       }
       return out;
@@ -743,7 +797,7 @@ function emitStmt(s: Stmt, indent: number): string {
         const noneArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "none");
         if (someArm && noneArm) {
           const boundVar = patternBinders(someArm.pattern)[0]; // ".some x" ⇒ "x"
-          const hName = `h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+          const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
           const lines = [
             `${pad}if ${hName} : (${scrut}).isSome = true then`,
             `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
@@ -987,7 +1041,7 @@ function emitPureExpr(e: Expr, indent: number): string {
       if (hasCU) {
         const c = emitExpr(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
-        const h = `_h${_depIfCounter++}`;
+        const h = freshName(`_h${_depIfCounter++}`);
         return `${pad}if ${h} : ${condProp} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
       }
       return `${pad}if ${emitExpr(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;

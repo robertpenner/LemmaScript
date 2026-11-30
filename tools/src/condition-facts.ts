@@ -24,12 +24,14 @@ import type { TExpr, TStmt, Ty } from "./typedir.js";
 import { isNullishStorageTy, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import type { TypeDecls } from "./typedecls.js";
-import { unionDeclOfTy, discriminantOf } from "./typedecls.js";
+import { unionDeclOfTy, discriminantOf, declOfDotted, tyBaseName, isAlwaysTruthyTy } from "./typedecls.js";
 
 /** Explicit context: declarations, optChain counter, and scope-local binders. */
 export interface CondCtx {
   decls: TypeDecls;
   oc: { n: number };
+  typeParams?: ReadonlySet<string>;
+  classNames?: ReadonlySet<string>;
   binders?: { names: Map<string, string>; used: Set<string> };
 }
 
@@ -105,8 +107,16 @@ export function bindPresentFact(f: PresentFact, ctx: CondCtx): PresentFact {
  *  `!e` and bare `e` are truthiness forms. `!!c` is the same check as `c`.
  *  Following TS, only pure access paths narrow; complex scrutinees return null. */
 export function presentFact(cond: TExpr): PresentFact | null {
-  if (cond.kind === "unop" && cond.op === "!" && cond.expr.kind === "unop" && cond.expr.op === "!")
-    return presentFact(cond.expr.expr);
+  if (cond.kind === "unop" && cond.op === "!") {
+    if (cond.expr.kind === "unop" && cond.expr.op === "!") return presentFact(cond.expr.expr);
+    // Negated explicit sentinel check: `!(x === undefined)`, `!(x !== undefined)`,
+    // `!(x === null)`, `!(x == null)`, etc. (#338). Non-truthiness facts invert
+    // cleanly by flipping `negated`.
+    const inner = presentFact(cond.expr);
+    if (inner && !inner.truthiness) {
+      return { ...inner, negated: !inner.negated };
+    }
+  }
   // `!e` where e is optional or nullish — a truthiness form: false iff e is
   // absent (None / Null / Undefined) OR its inner value is itself falsy.
   if (cond.kind === "unop" && cond.op === "!" && (cond.expr.ty.kind === "optional" || cond.expr.ty.kind === "nullish")) {
@@ -183,11 +193,14 @@ export const isFalsyCapableTy = (ty: Ty): boolean =>
   ["int", "nat", "string", "bool"].includes(ty.kind);
 
 // `Some(0)` / `Some("")` / `Some(false)` are falsy, so a truthiness check
-// (`if (o)`, `!o`, `o ? :`) over a nullable primitive must still test the bound
-// value. Nullable objects/arrays are always truthy, and `!== undefined` is a pure
-// presence check — neither needs the gate.
-export const canBeFalsy = (f: PresentFact): boolean =>
-  f.truthiness && isFalsyCapableTy(f.innerTy);
+// (`if (o)`, `!o`, `o ? :`) over a nullable primitive — or an undeclared/opaque
+// user type that could hide a falsy value like `T | number` — must still test
+// the bound value. Known always-truthy inners (records, arrays, classes, ...)
+// and `!== undefined` pure presence checks do not need the gate.
+export const canBeFalsy = (f: PresentFact, ctx?: CondCtx): boolean =>
+  f.truthiness && (ctx
+    ? !isAlwaysTruthyTy(f.innerTy, ctx.decls, ctx.classNames)
+    : isFalsyCapableTy(f.innerTy));
 export const bound = (f: PresentFact): TExpr =>
   ({ kind: "var", name: f.binder, ty: f.innerTy });
 
@@ -241,16 +254,49 @@ export function flattenOr(e: TExpr): TExpr[] {
  *  null otherwise). */
 export type NoneDetector = { scrutinee: TExpr; innerTy: Ty; binder: string; residual: TExpr | null };
 
+/** True when `e` cannot evaluate to `undefined` at runtime.
+ *  Rules out `undefined`, optional/nullish/void/unknown types, function type
+ *  parameters (which may be instantiated with `undefined`), and aliases to them,
+ *  while keeping concrete declared types (records, unions, enums, classes). */
+export function excludesUndefined(e: TExpr, decls: TypeDecls, typeParams?: ReadonlySet<string>): boolean {
+  if (e.kind === "var" && e.name === "undefined") return false;
+  return tyExcludesUndefined(e.ty, decls, typeParams);
+}
+
+function tyExcludesUndefined(ty: Ty, decls: TypeDecls, typeParams?: ReadonlySet<string>, depth = 0): boolean {
+  if (depth > 8) return false;
+  switch (ty.kind) {
+    case "optional":
+    case "nullish":
+    case "void":
+    case "unknown":
+      return false;
+    case "user": {
+      const base = tyBaseName(ty.name);
+      if (typeParams?.has(base)) return false;
+      const decl = declOfDotted(decls, base);
+      if (decl?.kind === "alias" && decl.aliasOfTy) {
+        return tyExcludesUndefined(decl.aliasOfTy, decls, typeParams, depth + 1);
+      }
+      return true;
+    }
+    default:
+      return true;
+  }
+}
+
 export function noneDetector(leaf: TExpr, ctx: CondCtx): NoneDetector | null {
-  // `x?.chain !== lit` — `undefined !== lit` is true when x is None.
+  // `x?.chain !== lit` — `undefined !== lit` is true when x is None, provided
+  // `lit` itself cannot evaluate to `undefined`.
   if (leaf.kind === "binop" && leaf.op === "!==") {
     const oc = leaf.left.kind === "optChain" ? leaf.left : leaf.right.kind === "optChain" ? leaf.right : null;
     if (oc && oc.kind === "optChain" && oc.obj.ty.kind === "optional" && !oc.obj.ty.fromNullish) {
+      const lit = leaf.left === oc ? leaf.right : leaf.left;
+      if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
       const binder = freshPathBinder(oc.obj, ctx);
       if (binder === null) return null;
       const unwrapped = applyChain({ kind: "var", name: binder, ty: oc.obj.ty.inner }, oc.chain);
       restoreDiscriminantFlag(unwrapped, ctx.decls);
-      const lit = leaf.left === oc ? leaf.right : leaf.left;
       return { scrutinee: oc.obj, innerTy: oc.obj.ty.inner, binder, residual: { kind: "binop", op: "!==", left: unwrapped, right: lit, ty: { kind: "bool" } } };
     }
   }
@@ -258,7 +304,7 @@ export function noneDetector(leaf: TExpr, ctx: CondCtx): NoneDetector | null {
   const detected = optionalPresentFact(leaf);
   if (detected && detected.negated) {
     const f = bindPresentFact(detected, ctx);
-    const residual: TExpr | null = canBeFalsy(f)
+    const residual: TExpr | null = canBeFalsy(f, ctx)
       ? { kind: "unop", op: "!", expr: { kind: "var", name: f.binder, ty: f.innerTy }, ty: { kind: "bool" } }
       : null;
     return { scrutinee: f.scrutinee, innerTy: f.innerTy, binder: f.binder, residual };
@@ -462,7 +508,7 @@ export function presentMatchStmts(f: PresentFact, some: TStmt[], none: TStmt[], 
     kind: "someMatch",
     scrutinee: f.scrutinee, binderTy: f.innerTy,
     binder: f.binder,
-    someBody: canBeFalsy(f) ? [{ kind: "if", cond: bound(f), then: some, else: none }] : some,
+    someBody: canBeFalsy(f, ctx) ? [{ kind: "if", cond: bound(f), then: some, else: none }] : some,
     noneBody: none,
   };
 }
@@ -474,7 +520,7 @@ export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: T
     kind: "someMatch",
     scrutinee: f.scrutinee, binderTy: f.innerTy,
     binder: f.binder,
-    someBody: canBeFalsy(f) ? { kind: "conditional", cond: bound(f), then: some, else: none, ty } : some,
+    someBody: canBeFalsy(f, ctx) ? { kind: "conditional", cond: bound(f), then: some, else: none, ty } : some,
     noneBody: none,
     ty,
   };

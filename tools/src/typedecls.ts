@@ -14,7 +14,7 @@
  */
 
 import type { Ty } from "./typedir.js";
-import type { TypeDeclInfo } from "./types.js";
+import type { TypeDeclInfo, VariantInfo } from "./types.js";
 
 export type TypeDecls = readonly TypeDeclInfo[];
 
@@ -63,9 +63,55 @@ export function discriminantOf(decls: TypeDecls, ty: Ty): string | undefined {
   return unionDeclOfTy(decls, ty)?.discriminant;
 }
 
+/** The only union variant not covered by the given labels, if exactly one remains. */
+export function remainingVariant(decl: TypeDeclInfo | undefined, matched: readonly string[]): VariantInfo | undefined {
+  if (decl?.kind !== "discriminated-union" || !decl.variants) return undefined;
+  const remaining = decl.variants.filter(v => !matched.includes(v.name));
+  return remaining.length === 1 ? remaining[0] : undefined;
+}
+
 /** Reverse lookup: the union declaration owning a variant (discriminated
  *  union) or literal value (string union) of this name. */
 export function declWithVariant(decls: TypeDecls, ctorOrValue: string): TypeDeclInfo | undefined {
   return decls.find(d => (d.kind === "discriminated-union" || d.kind === "string-union") &&
     ((d.variants?.some(v => v.name === ctorOrValue)) || (d.values?.includes(ctorOrValue) ?? false)));
+}
+
+/** Whether values of `ty` are guaranteed truthy in JS (collections, tuples,
+ *  functions, records, discriminated unions, classes, or non-empty
+ *  string-literal unions). Undeclared or opaque user types return `false`
+ *  because they may alias falsy-capable runtime values such as `T | number`;
+ *  truthiness lowering must fail closed rather than constant-folding them to
+ *  `true`. */
+export function isAlwaysTruthyTy(
+  ty: Ty,
+  decls: TypeDecls,
+  classNames?: ReadonlySet<string>,
+  seen: Set<string> = new Set(),
+): boolean {
+  if (ty.kind === "array" || ty.kind === "map" || ty.kind === "set" || ty.kind === "tuple" || ty.kind === "fn") {
+    return true;
+  }
+  if (ty.kind !== "user") return false;
+  const base = tyBaseName(ty.name);
+  if (classNames?.has(base)) return true;
+  const decl = declOf(decls, base);
+  if (!decl) return false;
+  if (decl.kind === "record") return true;
+  if (decl.kind === "discriminated-union") {
+    if (decl.discriminant === "__isArray__") {
+      if (seen.has(base)) return false;
+      seen.add(base);
+      const nonArray = decl.variants?.find(v => v.name === "NonArrayBranch")?.fields[0]?.type;
+      return nonArray ? isAlwaysTruthyTy(nonArray, decls, classNames, seen) : false;
+    }
+    return true;
+  }
+  if (decl.kind === "string-union") return !(decl.values ?? []).includes("");
+  if (decl.kind === "alias") {
+    if (seen.has(base)) return false;
+    seen.add(base);
+    return decl.aliasOfTy ? isAlwaysTruthyTy(decl.aliasOfTy, decls, classNames, seen) : false;
+  }
+  return false;
 }
